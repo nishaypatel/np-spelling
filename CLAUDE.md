@@ -94,7 +94,7 @@ assumption — see the next section for the ones already removed.
 | `js/words.js` | offline fallback copy of *an old* week — stale on purpose, only used when `data/weeks/*.json` cannot be fetched (e.g. `file://`). Not updated weekly |
 | `data/weeks/` | the source of truth: `manifest.json` + `shard-NNN.json` |
 | `tools/add-week.py` | adds a week to `data/weeks/` and validates it (`--check`) |
-| `api/tts.js` | Vercel function proxying cloud TTS — Azure, Google or ElevenLabs, one env var set each (CommonJS, Node 18). Needs a signed-in user with the `spelling` grant. `GET /api/tts?probe=1` reports which are working |
+| `api/tts.js` | Vercel function proxying cloud TTS — Azure, Google or ElevenLabs, one env var set each (CommonJS, Node 18). Needs a signed-in user with the `spelling` grant; text over 300 chars is a 400 and each user gets 60 provider calls a minute per instance (429). `GET /api/tts?probe=1` reports which are working. Tests: `node --test test/*.test.mjs` |
 | `api/_shared-auth.js` | CommonJS copy of the shared sign-in check kept identical in daily, fuel-prices and np-rtt-train — copy fixes across |
 
 ## Voices

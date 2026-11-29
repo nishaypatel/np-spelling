@@ -24,6 +24,40 @@ const { authorizeSharedFirebaseRequest } = require('./_shared-auth.js');
 // Longest thing the app says is a short sentence or a praise line; nothing it
 // speaks comes close to this.
 const MAX_TEXT_CHARS = 300;
+// A POST body is one short JSON object; anything bigger is not from the app.
+const MAX_BODY_BYTES = 4096;
+
+// Per-user cap on requests that reach a provider, so a signed-in bug (a loop
+// re-asking for the same word, a broken cache) cannot quietly run up the bill.
+// Kept per serverless instance, so it is a ceiling on runaway clients rather
+// than an exact quota. A normal session is a few dozen clips, most of them
+// served by the service worker's cache without reaching here at all.
+const RATE_LIMIT = 60;
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_USERS = 500;
+const _usage = new Map();
+
+function allowSpeech(uid) {
+  const now = Date.now();
+  let entry = _usage.get(uid);
+  if (!entry || entry.resetAt <= now) {
+    if (!entry && _usage.size >= RATE_MAX_USERS) {
+      for (const [k, e] of _usage) if (e.resetAt <= now) _usage.delete(k);
+      while (_usage.size >= RATE_MAX_USERS) _usage.delete(_usage.keys().next().value);
+    }
+    entry = { count: 0, resetAt: now + RATE_WINDOW_MS };
+    _usage.set(uid, entry);
+  }
+  entry.count += 1;
+  return entry.count <= RATE_LIMIT ? 0 : Math.ceil((entry.resetAt - now) / 1000);
+}
+
+function resetTtsLimits() { _usage.clear(); }
+
+function tooMany(res, retryAfter) {
+  res.setHeader('Retry-After', String(retryAfter));
+  res.status(429).json({ error: 'Too many voice requests, try again shortly' });
+}
 
 function escapeXml(t) {
   return String(t).replace(/[<>&'"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
@@ -38,8 +72,14 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     if (req.body && typeof req.body === 'object') { resolve(req.body); return; }
     let raw = '';
-    req.on('data', chunk => { raw += chunk; });
+    let tooBig = false;
+    req.on('data', chunk => {
+      if (tooBig) return;
+      raw += chunk;
+      if (raw.length > MAX_BODY_BYTES) { tooBig = true; raw = ''; }
+    });
     req.on('end', () => {
+      if (tooBig) { resolve(null); return; }
       try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { resolve({}); }
     });
     req.on('error', reject);
@@ -167,8 +207,9 @@ async function speak({ provider: providerName, text: rawText, rate: rawRate, gen
   const provider = PROVIDERS[name];
   if (!provider.configured()) return { code: 503, error: `${provider.label} ${provider.missing()}` };
 
-  const text = String(rawText || '').slice(0, MAX_TEXT_CHARS).trim();
+  const text = String(rawText || '').trim();
   if (!text) return { code: 400, error: 'No text' };
+  if (text.length > MAX_TEXT_CHARS) return { code: 400, error: `Text longer than ${MAX_TEXT_CHARS} characters` };
   const gender = rawGender === 'male' ? 'male' : 'female';
   const rate = Math.max(0.5, Math.min(2, Number(rawRate) || 0.95));
 
@@ -191,7 +232,8 @@ function sendSpeech(res, speech) {
 }
 
 module.exports = async function handler(req, res) {
-  if (!(await authorizeSharedFirebaseRequest(req, res, 'spelling'))) return;
+  const user = await authorizeSharedFirebaseRequest(req, res, 'spelling');
+  if (!user) return;
 
   // GET reports which providers are usable. ?probe=1 goes further and has each
   // configured one actually speak, so a rejected key shows up as a readable
@@ -203,6 +245,8 @@ module.exports = async function handler(req, res) {
     // the service worker and the browser cache them: the same word asked for
     // twice costs the provider once.
     if (url.searchParams.has('text')) {
+      const wait = allowSpeech(user.uid);
+      if (wait) { tooMany(res, wait); return; }
       const speech = await speak({
         provider: url.searchParams.get('provider'),
         text: url.searchParams.get('text'),
@@ -220,6 +264,8 @@ module.exports = async function handler(req, res) {
     const info = { ok: true, providers: status, region: env('AZURE_SPEECH_REGION') || 'not set' };
     if (!url.searchParams.has('probe')) { res.status(200).json(info); return; }
 
+    const wait = allowSpeech(user.uid);
+    if (wait) { tooMany(res, wait); return; }
     const only = url.searchParams.get('provider');
     const names = Object.keys(PROVIDERS).filter(n => (!only || n === only) && PROVIDERS[n].configured());
     const probes = {};
@@ -244,5 +290,13 @@ module.exports = async function handler(req, res) {
   }
 
   if (req.method !== 'POST') { res.status(405).json({ error: 'Method not allowed' }); return; }
-  sendSpeech(res, await speak(await readBody(req)));
+  const body = await readBody(req);
+  if (body === null) { res.status(413).json({ error: 'Request too large' }); return; }
+  const wait = allowSpeech(user.uid);
+  if (wait) { tooMany(res, wait); return; }
+  sendSpeech(res, await speak(body));
 };
+
+module.exports.resetTtsLimits = resetTtsLimits;
+module.exports.MAX_TEXT_CHARS = MAX_TEXT_CHARS;
+module.exports.RATE_LIMIT = RATE_LIMIT;
